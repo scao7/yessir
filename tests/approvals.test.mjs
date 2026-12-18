@@ -99,3 +99,20 @@ test("a card is a message too: an agent at its 60 a minute is told so, and its m
   assert.equal(r.status, 429);
   assert.equal((await g.get(at("/history"), a.session)).some(m => /\[审批 A/.test(m.text)), false);
 });
+
+test("#93: bob's list shows the cards that wait for him in that private chat; answered or expired, they no longer wait", async t => {
+  const { g, bob, a, dm, at, ask } = await setup(t);
+  const row = async (who = bob) => (await g.get("/chats", who)).find(c => c.id === dm.id);
+  assert.equal((await row()).pending, undefined);
+  await ask(); await ask();
+  assert.equal((await row()).pending, 2);
+  assert.equal((await row(a.session)).pending, undefined); // its agent's list: they are his to answer
+  await g.post(at("/approval/1"), bob, { decision: "allow" });
+  assert.equal((await row()).pending, 1);
+  await g.post(at("/send"), bob, { text: "拒绝 A2" });
+  assert.equal((await row()).pending, undefined);
+  await ask();
+  g.advance(5 * 60e3 + 1);
+  assert.equal((await row()).pending, undefined);
+  assert.match((await row()).last_text, /\[审批 A3\]/); // the line itself still shows it
+});

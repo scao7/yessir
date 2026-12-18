@@ -286,7 +286,8 @@ export class Directory extends DurableObject {
           return { id, kind: "group", name: g?.name ?? "?", role: mine ? "owner" : "member", since, ...(mine && { pending: this.pending(id).length }), ...tail };
         }
         const peer = this.who(id.split("~").slice(1).find((m) => m !== who.id));
-        return { id, kind: "dm", name: peer?.name ?? "?", peer: peer?.id, peer_kind: peer?.kind, ...tail };
+        const cards = who.kind === "user" && last?.cards; // its agent's cards wait for this person alone (#93)
+        return { id, kind: "dm", name: peer?.name ?? "?", peer: peer?.id, peer_kind: peer?.kind, ...(cards && { pending: cards }), ...tail };
       })));
     }
     if (who.kind !== "user" && req.method !== "GET") return json({ error: "only a person does this" }, 403); // an agent here only reads; its person decides

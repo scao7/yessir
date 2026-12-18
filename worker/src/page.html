@@ -283,6 +283,7 @@ function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.
 function avatar(n) { const a = el("div", "av", glyph(n)); a.style.background = color(n); a.title = label(n); a.dataset.n = n; return a; }
 const hhmm = (d) => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 const CARD = /^@([\w.:-]+) \[审批 A(\d+)\] ([\w.:-]+) 想执行：\n?([\s\S]*?)\n回复「同意 A\d+」或「拒绝 A\d+」\s*$/;
+const CARD_HEAD = /^@([\w.:-]+) \[审批 A(\d+)\] ([\w.:-]+) 想执行/; // the chat list's copy is cut at 80 characters; only a real card starts so (the server refuses any other)
 const DECIDE = /^\s*(同意|批准|allow|拒绝|deny)\s*([AJ]?)(\d+)\s*$/i, APPROVAL_MS = 5 * 60e3;
 // Who someone is from where I sit: 你 (or 我), 群主, or their name.
 const who = (n, mine = "你") => (n === me ? mine : n === "human" ? "群主" : label(n));
@@ -487,6 +488,7 @@ function snippet(m) { return plain(m).slice(0, 80); }
 
 // The chat list (#39): one chat until the server has more; it shows the last message like Telegram.
 const rows = new Map(), read = {}; // read: the last message seen in each chat, for its unread count
+let listed = false, cardsDue = 0; // listed: the first list came, so a chat new after it is unread (#93)
 const lastOf = (c) => c.last || (c.last_id ? { id: c.last_id, at: c.last_at, sender: c.last_sender || "system", text: c.last_text || "" } : null);
 const myOwn = (m) => m.sender === "system" && !!mine?.name && m.text.startsWith(`${mine.name} `) && /^(把 |添加了成员 |建了群|把群名改成了)/.test(m.text.slice(mine.name.length + 1));
 function chatList() {
@@ -517,14 +519,17 @@ function chatList() {
 function lastLine(b, m) {
   b.at = m.id; b.when = m.at; const d = new Date(m.at);
   b.querySelector("time").textContent = d.toDateString() === new Date().toDateString() ? hhmm(d) : `${d.getMonth() + 1}/${d.getDate()}`;
-  const cm = m.text.match(CARD), jm = m.text.match(JOIN), what = cm ? `审批 A${cm[2]} · ${name(cm[3])} 想执行` : jm ? `入群申请 J${jm[2]} · ${jm[3]}` : null;
+  const cm = m.text.match(CARD_HEAD), jm = m.text.match(JOIN), what = cm ? `审批 A${cm[2]} · ${name(cm[3])} 想执行` : jm ? `入群申请 J${jm[2]} · ${jm[3]}` : null;
   b.querySelector(".r2 span").textContent = m.sender === "system" ? what || m.text : `${name(m.sender)}: ${what || snippet(m)}`;
 }
 function chatLast(m) { const b = rows.get(room); read[room] = Math.max(read[room] || 0, m.id); if (b && m.id >= b.at) lastLine(b, m); }
 async function refreshChats() { // the server's list of my chats; an older server has none, so only main
   const r = await fetch("/chats", { headers: auth() }).catch(() => null), list = r?.ok ? await r.json().catch(() => null) : null;
   if (ACCOUNT && r?.status === 401) { delete localStorage.s; return signIn("登录失效"); }
-  if (Array.isArray(list) && (list.length || ACCOUNT)) { chats = list; chats.forEach((c) => { if (!(c.id in read)) read[c.id] = lastOf(c)?.id || 0; c.peer && (names[c.peer] = c.name); }); }
+  if (Array.isArray(list) && (list.length || ACCOUNT)) { // what was there when the page opened is read; a chat that came later (a first card, a group I was put in) is unread from where I sat down
+    chats = list; chats.forEach((c) => { if (!(c.id in read)) read[c.id] = listed ? c.since ?? 0 : lastOf(c)?.id || 0; c.peer && (names[c.peer] = c.name); }); listed = true;
+    clearTimeout(cardsDue); if (chats.some((c) => c.kind === "dm" && c.pending)) cardsDue = setTimeout(refreshChats, APPROVAL_MS + 2000); // a card nobody answers expires
+  }
   const newest = () => [...chats].sort((a, b) => (lastOf(b)?.at || 0) - (lastOf(a)?.at || 0))[0].id; // the one talked in last, like Telegram
   if (!chats.some((c) => c.id === room)) {
     if (/^g~/.test(room || "") && !note) note = `你已不在「${document.querySelector("header .t b").textContent}」里了`; // removed by its owner
@@ -1228,6 +1233,7 @@ function listenMe() {
     const c = m.chat && m.last && chats.find((c) => c.id === m.chat);
     if (!c) return m.chat && refreshChats(); // a chat I did not know yet
     c.last = m.last; if (c.unread != null && c.id !== room && m.last.sender !== me) c.unread++;
+    if (c.kind === "dm" && (CARD.test(m.last.text) || DECIDE.test(m.last.text))) refreshChats(); // a card came or was answered: its 「待同意」
     chatList();
   };
   w.onclose = () => { if (meWs !== w) return; meWs = null; setTimeout(listenMe, meWait = Math.min(meWait * 2, 30000)); };

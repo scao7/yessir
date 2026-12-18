@@ -102,7 +102,10 @@ export class Chat extends DurableObject {
       for (const m of msgs || []) this.sql.exec("INSERT INTO msg(at, sender, text) VALUES (?, ?, ?)", m.at, m.sender, m.text);
       return json({ last: this.last()?.id ?? null });
     }
-    if (url.pathname === "/internal/last") return json(this.last());
+    if (url.pathname === "/internal/last") { // the list's line for this chat; and how many cards still wait for an answer (#93)
+      const last = this.last(), cards = this.sql.exec("SELECT COUNT(*) AS n FROM approval WHERE status = 'pending' AND at > ?", Date.now() - APPROVAL_MS).one().n;
+      return json(last && { ...last, cards });
+    }
     if (url.pathname === "/internal/note" && req.method === "POST") return json({ id: this.post("system", (await req.json()).text) }); // who came, left, was removed
     if (url.pathname === "/internal/tell" && req.method === "POST") { this.tell(await req.json()); return json({ ok: true }); } // {type:"pending"}: no content, the owner asks
     if (url.pathname === "/ws") { // signs in with its first message, like the group's

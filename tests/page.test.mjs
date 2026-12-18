@@ -17,3 +17,10 @@ test("the page and agentchat agree on whom a message is for", () => {
     assert.equal(forMe(text, "alice"), mine, `agentchat: ${text}`);
   }
 });
+
+test("the chat list names a card from the first 80 characters /chats gives (#93)", () => {
+  const head = take("../worker/src/page.html", "CARD_HEAD", [])();
+  const card = "@u:39da5b7de735 [审批 A12] a:5bd595a65da1 想执行：\nBash：wrangler deploy --env production\n回复「同意 A12」或「拒绝 A12」";
+  assert.deepEqual(card.slice(0, 80).match(head).slice(1, 4), ["u:39da5b7de735", "12", "a:5bd595a65da1"]);
+  assert.equal("看一下 @u:1 [审批 A1] a:2 想执行".match(head), null); // only a message that starts as a card
+});
