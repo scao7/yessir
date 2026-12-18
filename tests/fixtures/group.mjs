@@ -40,7 +40,7 @@ export function group(t, vars = {}, roomId = "main") {
   const dirSockets = new Set(), later = []; // later: what an object left running after it answered (waitUntil)
   const directory = new Directory({ storage: { sql: store(t) }, getWebSockets: () => [...dirSockets] }, env);
   const chats = new Map();
-  function chatOf() { const sockets = new Set(); const c = new Chat({ storage: { sql: store(t) }, getWebSockets: () => [...sockets], waitUntil: p => later.push(p) }, env); c.sockets$ = sockets; return c; }
+  function chatOf() { const sockets = new Set(); const c = new Chat({ storage: { sql: store(t), setAlarm: (at) => { c.alarm$ = at; } }, getWebSockets: () => [...sockets], waitUntil: p => later.push(p) }, env); c.sockets$ = sockets; return c; } // alarm$: when it asked to be woken (#91)
   const google = { token: null, user: null, asked: [] }; // what the fake Google answers (#39)
   let now = Date.now();
   t.mock.method(Date, "now", () => now);

@@ -2,7 +2,7 @@
 // Every request and every socket is checked against the seats: not seated, nothing (403), whatever the session.
 // Only the directory seats and unseats people (through /internal/, which the Worker refuses from outside).
 import { DurableObject } from "cloudflare:workers";
-import { body, limiter, sessionInfo, TOO_FAST } from "./common.js";
+import { body, limiter, sessionInfo, TOO_FAST, presence, nextChange } from "./common.js";
 
 // An agent's approval card (#39, as the old group's #52): in its private chat with its person, who alone answers it.
 const APPROVAL_MS = 5 * 60e3, CARD = /^\s*@\S+\s*\[(审批 A|入群 J)\d+\]/, DECIDE = /^\s*(同意|批准|allow|拒绝|deny)\s*A?(\d+)\s*$/i;
@@ -14,6 +14,7 @@ export class Chat extends DurableObject {
     this.sql = ctx.storage.sql; this.tooFast = limiter();
     this.sql.exec("CREATE TABLE IF NOT EXISTS seat(id TEXT PRIMARY KEY, kind TEXT, name TEXT, added INTEGER)");
     try { this.sql.exec("ALTER TABLE seat ADD COLUMN role TEXT"); } catch {} // step 2: a group's owner; already there after the first time
+    for (const c of ["busy INTEGER", "note TEXT", "note_at INTEGER", "step TEXT", "step_at INTEGER"]) try { this.sql.exec(`ALTER TABLE seat ADD COLUMN ${c}`); } catch {} // #91: an agent's state
     this.sql.exec("CREATE TABLE IF NOT EXISTS msg(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, sender TEXT, text TEXT)");
     // Everyone who ever sat here, by their last name: who left or was removed still signs their old messages. Not a seat.
     this.sql.exec("CREATE TABLE IF NOT EXISTS known(id TEXT PRIMARY KEY, name TEXT)");
@@ -36,9 +37,16 @@ export class Chat extends DurableObject {
   sockets(id) { return this.ctx.getWebSockets().filter((ws) => !id || ws.deserializeAttachment()?.who?.id === id); }
   members(gone) { // gone: a socket that is closing, already not here
     const on = new Set(this.sockets().filter((ws) => ws !== gone).map((ws) => ws.deserializeAttachment()?.who?.id).filter(Boolean));
-    return this.sql.exec("SELECT id, kind, name, role FROM seat ORDER BY added, id").toArray()
-      .map(({ role, ...m }) => ({ ...m, ...(role && { role }), status: on.has(m.id) ? "online" : "offline" }));
+    return this.sql.exec("SELECT id, kind, name, role, busy, note, note_at, step, step_at FROM seat ORDER BY added, id").toArray()
+      .map(({ role, busy, note, note_at, step, step_at, ...m }) => ({ ...m, ...(role && { role }), ...presence({ busy, note, note_at, step, step_at }, on.has(m.id)) }));
   }
+  // #91: an agent's state changed, or ran out with time (nothing else happens then): show it, and wake when the next one runs out.
+  show() {
+    this.tell({ members: this.members() });
+    const next = nextChange(this.sql.exec("SELECT busy, note_at, step_at FROM seat").toArray());
+    if (next) this.ctx.storage.setAlarm(next);
+  }
+  alarm() { this.show(); }
   tell(v) { const out = JSON.stringify(v); for (const ws of this.sockets()) if (ws.readyState !== 2 && ws.readyState !== 3 && ws.deserializeAttachment()?.who) try { ws.send(out); } catch {} }
   post(sender, text, card = false) {
     if (typeof text !== "string" || !text.trim() || text.length > 4000) return null;
@@ -87,6 +95,15 @@ export class Chat extends DurableObject {
         for (const ws of this.sockets(id)) try { ws.close(1008, "left this chat"); } catch {}
       }
       this.tell({ members: this.members() });
+      return json({ ok: true });
+    }
+    if (url.pathname === "/internal/busy" && req.method === "POST") { // #91: an agent's state, from the directory to each chat it sits in
+      const { id, note, done, step } = await req.json(), now = Date.now();
+      if (step !== undefined) this.sql.exec("UPDATE seat SET step = ?, step_at = ? WHERE id = ?", step, step === null ? null : now, id); // null: its turn ended
+      else if (done) this.sql.exec("UPDATE seat SET busy = NULL, note = NULL, note_at = NULL, step = NULL, step_at = NULL WHERE id = ?", id);
+      else if (note) this.sql.exec("UPDATE seat SET busy = ?, note = ?, note_at = ? WHERE id = ?", now, note, now, id);
+      else this.sql.exec("UPDATE seat SET busy = ? WHERE id = ?", now, id); // woken: a ring neither renews nor revives a note
+      this.show();
       return json({ ok: true });
     }
     if (url.pathname === "/internal/rename" && req.method === "POST") {
@@ -158,6 +175,7 @@ export class Chat extends DurableObject {
       const who = await sessionInfo(this.env, m.auth);
       if (!this.seated(who?.id)) return ws.close(1008, "sign in first");
       ws.serializeAttachment({ who });
+      if (who.kind === "agent") this.sql.exec("UPDATE seat SET busy = NULL WHERE id = ?", who.id); // listening again (#91); what it said keeps its own clock
       ws.send(JSON.stringify({ signedIn: true, as: who.id }));
       return this.tell({ members: this.members() });
     }

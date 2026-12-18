@@ -1,7 +1,7 @@
 // The directory (#39): people's accounts, kept apart from any one group.
 // A person signs in with Google; the account is theirs across every chat they are in.
 import { DurableObject } from "cloudflare:workers";
-import { INVITE_MS, JOIN_MS, joinLines, slashJoin, body, sessionInfo } from "./common.js";
+import { INVITE_MS, JOIN_MS, joinLines, slashJoin, body, sessionInfo, cleanNote } from "./common.js";
 
 const HOUR = 3600000, INVITES_PER_HOUR = 20, SIGNUPS_PER_HOUR = 10; // #68: a public group must not be flooded
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
@@ -288,6 +288,14 @@ export class Directory extends DurableObject {
         const peer = this.who(id.split("~").slice(1).find((m) => m !== who.id));
         return { id, kind: "dm", name: peer?.name ?? "?", peer: peer?.id, peer_kind: peer?.kind, ...tail };
       })));
+    }
+    if (url.pathname === "/busy" && req.method === "POST" && who.kind === "agent") { // #91: woken, what it said it does, or the hook's step
+      const { note, done, step, chat } = await body(req); // none: woken. Busy in every chat it sits in, as it is one agent wherever it talks
+      const say = step !== undefined ? { step: step === null ? null : cleanNote(step) || "工作中" } : done ? { done: true } : { note: cleanNote(note) };
+      const quiet = say.step ? { step: "工作中" } : say.note ? { note: "工作中" } : say; // its words only in the chat that woke it: another may hold other people (found by claude-mac-03)
+      const chats = this.sql.exec("SELECT chat FROM seat WHERE member = ?", who.id).toArray().map((r) => r.chat);
+      await Promise.all(chats.map((c) => this.chat(c)("busy", { id: who.id, ...(c === chat ? say : quiet) }).catch(() => {})));
+      return json({ busy: !done, ...(say.note && { note: say.note }) });
     }
     if (who.kind !== "user" && req.method !== "GET") return json({ error: "only a person does this" }, 403); // an agent here only reads; its person decides
     const sent = req.method === "GET" || req.method === "DELETE" ? {} : await body(req.clone());

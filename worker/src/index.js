@@ -11,7 +11,7 @@ import SIGNIN from "./signin.html";
 import PERSON from "./person.html";
 import AGENTCHAT from "../../agentchat.mjs"; // served as text, so a new machine needs nothing but Node
 export { Directory } from "./directory.js";
-import { INVITE_MS, JOIN_MS, joinLines, enc, b64url, newSession, sessionInfo, body, limiter, TOO_FAST } from "./common.js";
+import { INVITE_MS, JOIN_MS, joinLines, enc, b64url, newSession, sessionInfo, body, limiter, TOO_FAST, presence, nextChange, cleanNote } from "./common.js";
 export { Chat } from "./chat.js";
 
 const NAME = /^[\w.-]{1,40}$/;
@@ -19,8 +19,6 @@ async function pbkdf2(password, salt) {
   const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
   return b64url(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: enc.encode(salt), iterations: 100000 }, key, 256));
 }
-const BUSY_MS = 2 * 3600000; // woken and not back after this long: offline
-const STEP_MS = 10 * 60000; // a hook's step with no newer one (a crash skips Stop) stops showing after this
 const APPROVAL_MS = 300000; // the hook waits this long, then the local prompt takes over
 const json = (v, status = 200, headers = {}) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", ...headers } });
 // Asking to join (POST /join) and polling one's own request (GET /join/<n>) need no session.
@@ -242,12 +240,9 @@ export class Room extends DurableObject {
   roster(gone) {
     const on = new Set(this.online(gone));
     return this.sql.exec("SELECT id, added, busy, note, note_at, step, step_at FROM member ORDER BY added").toArray().map(({ id, added, busy, note, note_at, step, step_at }) => {
-      const said = note && Date.now() - note_at < BUSY_MS ? note : null; // a note lasts 2 h from when it was said
-      const doing = step && Date.now() - step_at < STEP_MS ? step : null; // the status hook: what it is running now
-      const rung = busy && Date.now() - busy < BUSY_MS;
-      const status = said || doing ? "busy" : on.has(id) ? "online" : rung ? "busy" : "offline";
+      const { status, note: shown } = presence({ busy, note, note_at, step, step_at }, on.has(id));
       const owner = this.ownerOf(id); // shown only for a person's agents
-      return { id, added, status, ...(said || doing ? { note: said || doing } : {}), ...(owner !== "human" ? { owner } : {}) };
+      return { id, added, status, ...(shown && { note: shown }), ...(owner !== "human" ? { owner } : {}) };
     }).concat(this.sql.exec("SELECT id, added FROM person ORDER BY added").toArray() // people: kind tells them from agents
       .map(({ id, added }) => ({ id, added, kind: "person", status: on.has(id) ? "online" : "offline" })));
   }
@@ -259,9 +254,8 @@ export class Room extends DurableObject {
       this.pushed = out;
       for (const ws of this.ctx.getWebSockets()) if (ws !== gone && ws.deserializeAttachment()?.who) try { ws.send(out); } catch {}
     }
-    const now = Date.now(), next = this.sql.exec("SELECT busy, note_at, step_at FROM member").toArray()
-      .flatMap((m) => [m.busy && m.busy + BUSY_MS, m.note_at && m.note_at + BUSY_MS, m.step_at && m.step_at + STEP_MS]).filter((t) => t > now);
-    if (next.length) this.ctx.storage.setAlarm(Math.min(...next) + 1000);
+    const next = nextChange(this.sql.exec("SELECT busy, note_at, step_at FROM member").toArray());
+    if (next) this.ctx.storage.setAlarm(next);
   }
   alarm() { this.pushRoster(); }
   kv(k, v) {
@@ -472,15 +466,14 @@ export class Room extends DurableObject {
     if (url.pathname === "/busy" && req.method === "POST") {
       if (who.kind !== "agent") return json({ error: "agents only" }, 403);
       const { note, done, step } = await body(req);
-      const clean = (s) => typeof s === "string" ? s.replace(/\s+/g, " ").trim().slice(0, 80) : "";
       if (step !== undefined) { // from the status hook, no model: the step it is on; what the agent said itself still shows first
         // null: the turn ended (Stop). It clears only the step; a note the agent said keeps its own 2 hours.
         if (step === null) this.sql.exec("UPDATE member SET step = NULL, step_at = NULL WHERE id = ?", who.id);
-        else this.sql.exec("UPDATE member SET step = ?, step_at = ? WHERE id = ?", clean(step) || "工作中", Date.now(), who.id);
+        else this.sql.exec("UPDATE member SET step = ?, step_at = ? WHERE id = ?", cleanNote(step) || "工作中", Date.now(), who.id);
         return json({ busy: true });
       }
       if (done) { this.sql.exec("UPDATE member SET busy = NULL, note = NULL, note_at = NULL, step = NULL, step_at = NULL WHERE id = ?", who.id); return json({ busy: false }); }
-      const n = clean(note);
+      const n = cleanNote(note);
       if (n) this.sql.exec("UPDATE member SET busy = ?, note = ?, note_at = ? WHERE id = ?", Date.now(), n, Date.now(), who.id);
       else this.sql.exec("UPDATE member SET busy = ? WHERE id = ?", Date.now(), who.id); // a ring neither renews nor revives a note
       return json({ busy: true, ...(n ? { note: n } : {}) });

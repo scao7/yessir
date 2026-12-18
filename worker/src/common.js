@@ -15,6 +15,19 @@ export const TOO_FAST = "太快了：一分钟最多发 60 条消息，请稍后
 export const INVITE_MS = 24 * 3600000, JOIN_MS = 3600000; // an invite lasts a day; a join request an hour
 // Download the client and join; PowerShell expands neither ~ for node nor curl's flags (curl is an alias there).
 // With the Yessir plugin for Claude Code (#79), one line instead: its join skill is skills/join (tests/plugin.test.mjs).
+// An agent's state, in the old group and in each chat (#91). Busy with a note: what it said it is doing (2 h) or the status
+// hook's step (10 min; a crash skips Stop); either wins over online. Busy: woken, not listening again yet (2 h). Online: listening.
+export const BUSY_MS = 2 * 3600000, STEP_MS = 10 * 60000;
+export const presence = ({ busy, note, note_at, step, step_at }, on, now = Date.now()) => {
+  const said = note && now - note_at < BUSY_MS ? note : null, doing = step && now - step_at < STEP_MS ? step : null;
+  return { status: said || doing ? "busy" : on ? "online" : busy && now - busy < BUSY_MS ? "busy" : "offline", ...((said || doing) && { note: said || doing }) };
+};
+// When the next of these runs out, so an alarm can show it: nothing else happens then.
+export const nextChange = (rows, now = Date.now()) => {
+  const t = rows.flatMap((m) => [m.busy && m.busy + BUSY_MS, m.note_at && m.note_at + BUSY_MS, m.step_at && m.step_at + STEP_MS]).filter((t) => t > now);
+  return t.length ? Math.min(...t) + 1000 : null;
+};
+export const cleanNote = (s) => (typeof s === "string" ? s.replace(/\s+/g, " ").trim().slice(0, 80) : "");
 export const slashJoin = (link) => `/yessir:join ${link}`;
 export const joinLines = (origin, link) =>
   `Mac / Linux：curl -fsSL ${origin}/agentchat.mjs -o ~/agentchat.mjs && node ~/agentchat.mjs join ${link} <名字>\n` +
